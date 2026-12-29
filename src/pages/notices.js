@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const { injectCSS, log, warn, error, readParam, stripParams, waitForMatch, docKey } = OxygenUtils;
+  const { sleep, injectCSS, log, warn, error, readParam, stripParams, waitForMatch, docKey } = OxygenUtils;
 
   const ORIGIN = 'https://app.pelatologio.gr';
 
@@ -293,72 +293,79 @@
   // after it created the replacement notice. Cancelling is IRREVERSIBLE in Oxygen, so
   // every doubt refuses and does nothing:
   //   - 0 or 2+ rows with that number on the list
-  //   - the row reads cancelled, or is not pending (no convert link: completed)
-  //   - the row does not yield exactly one internal docid
-  //   - the docid is not in the list form's own search_array (wrong kind of id)
-  //   - the list's search form cannot be found (we send what Oxygen's UI sends)
-  // The request is Oxygen's own UI call, captured by Antonis 2026-11-01:
+  //   - the row's own status cell (not_status_<docid>) is not exactly «Εκκρεμεί». Never
+  //     read the whole row: its kebab menu names every status, whatever the real one is
+  //   - the row's data-docid values, row id and status cell id are not one same docid
+  //   - Oxygen's own jvars() gives no fields, or its search_array lacks the docid
+  // The request is Oxygen's own UI call (captured 2026-11-01, unchanged 2026-12-29):
   //   POST /loads/notices_actions.php
   //   option=notice_status_change&option2=cancel&docid=550586
-  //   &jqPost[0][name]=pin1&jqPost[0][value]=&...&jqPost[21][name]=search_array&...
-  // jqPost is jQuery's serializeArray() of the list's filter form, built here from
-  // the live form, never hard-coded.
-  // NOT tested against the real Oxygen (irreversible). First real use: read the
+  //   &jqPost[0][name]=...&jqPost[0][value]=...&jqPost[N][name]=search_array&...
+  // jqPost is what window.jvars() returns: serializeArray() of every field on the page.
+  // Success is claimed only after the reload, from the list itself (showCancelFlash).
+  // NOT yet used on the real Oxygen (irreversible). First real use: read the
   // console lines starting "shire_cancel:".
   const CANCEL_PARAM = 'shire_cancel';
   const DOCID_RE = /^\d{1,12}$/;
   const FLASH_KEY = 'oxygenShireCancelFlash';
-  const CANCELLED_TEXT_RE = /ακυρωμ|ακυρώθ|cancel/i;
+  const STATUS_PENDING = 'Εκκρεμεί';
+  const STATUS_CANCELLED = 'Ακυρώθηκε';
 
-  // Every distinct data-docid inside the row (the convert link carries it). Exactly
-  // one distinct value, or nothing.
+  function statusCellOf(row) {
+    const cells = row.querySelectorAll('[id^="not_status_"]');
+    return cells.length === 1 ? cells[0] : null;
+  }
+
+  // Trimmed text of the row's status cell, '' when there is no such cell.
+  function statusOf(row) {
+    const cell = statusCellOf(row);
+    return cell ? cell.textContent.trim() : '';
+  }
+
+  // The row's docid, only when every data-docid, the row id and the status cell id agree.
   function rowDocid(row) {
-    const ids = new Set();
-    for (const el of row.querySelectorAll('[data-docid]')) {
-      const v = (el.getAttribute('data-docid') || '').trim();
-      if (v) ids.add(v);
-    }
-    if (ids.size !== 1) {
-      log('shire_cancel: row data-docid values: ' + JSON.stringify(Array.from(ids)));
-      return null;
-    }
-    return Array.from(ids)[0];
-  }
-
-  function rowLooksCancelled(row) {
-    return CANCELLED_TEXT_RE.test(row.textContent || '') || /cancel/i.test(row.className || '');
-  }
-
-  // The list's filter form: the one holding search_array (jqPost's last field in the
-  // capture). Fallback: the form holding pin1 (jqPost's first field).
-  function findSearchForm() {
-    const byArray = document.querySelector('form [name="search_array"]');
-    if (byArray && byArray.form) return byArray.form;
-    const byPin = document.querySelector('form [name="pin1"]');
-    if (byPin && byPin.form) return byPin.form;
+    const ids = new Set(Array.from(row.querySelectorAll('[data-docid]'), (el) => el.getAttribute('data-docid')));
+    const docid = ids.size === 1 ? Array.from(ids)[0] : '';
+    const cell = statusCellOf(row);
+    if (DOCID_RE.test(docid) && row.id === 'notice_id_' + docid && cell && cell.id === 'not_status_' + docid) return docid;
+    log('shire_cancel: ids disagree, data-docid=' + JSON.stringify(Array.from(ids)) + ', row="' + row.id + '", status cell="' + (cell ? cell.id : '') + '"');
     return null;
   }
 
-  // jQuery serializeArray() when jQuery is on the page (what Oxygen itself uses);
-  // otherwise the same rules by hand: named, enabled, non-button controls, checked
-  // boxes and radios only, every selected option.
-  function serializeForm(form) {
-    if (window.jQuery) {
-      return window.jQuery(form).serializeArray().map((f) => ({ name: f.name, value: f.value }));
+  // The one row that may be cancelled: { docid, row }, or { refusal } with the message.
+  function findCancellable(number) {
+    const rows = findNoticeRows(number);
+    if (rows.length === 0) {
+      return { refusal: 'Shire: η ειδοποίηση ' + number + ' δεν βρέθηκε σε αυτή τη σελίδα. Δεν ακυρώθηκε τίποτα.' };
     }
-    const out = [];
-    for (const el of form.elements) {
-      if (!el.name || el.disabled) continue;
-      const type = (el.type || '').toLowerCase();
-      if (['submit', 'button', 'reset', 'image', 'file'].includes(type)) continue;
-      if ((type === 'checkbox' || type === 'radio') && !el.checked) continue;
-      if (el.tagName === 'SELECT') {
-        for (const opt of el.options) if (opt.selected) out.push({ name: el.name, value: opt.value });
-        continue;
-      }
-      out.push({ name: el.name, value: (el.value || '').replace(/\r?\n/g, '\r\n') });
+    if (rows.length > 1) {
+      return { refusal: 'Shire: ' + rows.length + ' ειδοποιήσεις με αριθμό ' + number + '. Δεν ακυρώθηκε τίποτα, ακύρωσέ τη χειροκίνητα.' };
     }
-    return out;
+    const row = rows[0];
+    const status = statusOf(row);
+    if (status === STATUS_CANCELLED) {
+      return { refusal: 'Shire: η ειδοποίηση ' + number + ' είναι ήδη ακυρωμένη. Δεν έγινε τίποτα.' };
+    }
+    if (status !== STATUS_PENDING) {
+      return { refusal: 'Shire: η ειδοποίηση ' + number + ' δεν είναι σε εκκρεμότητα (κατάσταση: ' + (status || 'άγνωστη') + '). Δεν ακυρώθηκε.' };
+    }
+    const docid = rowDocid(row);
+    if (!docid) {
+      return { refusal: 'Shire: δεν βρέθηκε το εσωτερικό id της ειδοποίησης ' + number + '. Δεν ακυρώθηκε τίποτα.' };
+    }
+    return { docid: docid, row: row };
+  }
+
+  // Oxygen's own jqPost fields, or null unless their search_array lists the docid.
+  function readCancelFields(docid) {
+    if (typeof window.jvars !== 'function') return null;
+    let fields = null;
+    try { fields = window.jvars(); } catch (e) { return null; }
+    if (!Array.isArray(fields)) return null;
+    const searchArray = fields.find((f) => f && f.name === 'search_array');
+    if (!searchArray) return null;
+    const listed = String(searchArray.value).split(',').map((v) => v.trim());
+    return listed.includes(docid) ? fields : null;
   }
 
   function buildCancelBody(docid, fields) {
@@ -376,50 +383,28 @@
   async function handleShireCancel(number, allKeys) {
     if (window.__oxygenShireCancelSent) return; // never twice per page load
     shireSay('Shire: αναζήτηση ειδοποίησης ' + number + ' για ακύρωση…');
-    const rows = await waitForMatch(() => {
-      const r = findNoticeRows(number);
-      return r.length ? r : null;
-    }, 8000);
+    await waitForMatch(() => findNoticeRows(number).length > 0, 8000);
 
     // Strip before anything else happens, so a refresh or Back never repeats it.
     stripParams(allKeys);
 
-    if (!rows) {
-      shireSay('Shire: η ειδοποίηση ' + number + ' δεν βρέθηκε σε αυτή τη σελίδα. Δεν ακυρώθηκε τίποτα.', 'fail');
+    const first = findCancellable(number);
+    if (first.refusal) {
+      shireSay(first.refusal, 'fail');
       return;
     }
-    if (rows.length > 1) {
-      shireSay('Shire: ' + rows.length + ' ειδοποιήσεις με αριθμό ' + number + '. Δεν ακυρώθηκε τίποτα, ακύρωσέ τη χειροκίνητα.', 'fail');
+    // Oxygen fills search_array just after it renders the rows. Setting an input's value
+    // is no DOM mutation, so a late one may only be seen at the timeout's last check.
+    const fields = await waitForMatch(() => readCancelFields(first.docid), 4000);
+    if (!fields) {
+      log('shire_cancel: jvars is ' + typeof window.jvars + ', no search_array with docid ' + first.docid);
+      shireSay('Shire: η λίστα του Oxygen δεν επιβεβαίωσε το id ' + first.docid + ' της ειδοποίησης ' + number + '. Δεν ακυρώθηκε τίποτα.', 'fail');
       return;
     }
-    const row = rows[0];
-    if (rowLooksCancelled(row)) {
-      shireSay('Shire: η ειδοποίηση ' + number + ' είναι ήδη ακυρωμένη. Δεν έγινε τίποτα.', 'fail');
-      return;
-    }
-    if (!getTempId(row)) {
-      shireSay('Shire: η ειδοποίηση ' + number + ' δεν είναι σε εκκρεμότητα (ίσως έχει ολοκληρωθεί). Δεν ακυρώθηκε.', 'fail');
-      return;
-    }
-    const form = findSearchForm();
-    if (!form) {
-      log('shire_cancel: forms on page: ' + JSON.stringify(Array.from(document.forms).map((f) => f.id || f.name || f.getAttribute('action'))));
-      shireSay('Shire: δεν βρέθηκε η φόρμα αναζήτησης της λίστας. Δεν ακυρώθηκε τίποτα.', 'fail');
-      return;
-    }
-    const fields = serializeForm(form);
-    const searchArray = fields.find((f) => f.name === 'search_array');
-    // The convert link's data-docid (same id the ΑΠ/ΤΙΜ POST uses). With search_array
-    // present it must be one of the listed ids; without it, every data-docid in the
-    // row must agree.
-    const docid = searchArray ? getTempId(row) : rowDocid(row);
-    if (!docid || !DOCID_RE.test(docid)) {
-      shireSay('Shire: δεν βρέθηκε το εσωτερικό id της ειδοποίησης ' + number + '. Δεν ακυρώθηκε τίποτα.', 'fail');
-      return;
-    }
-    if (searchArray && searchArray.value.split(',').map((v) => v.trim()).indexOf(docid) === -1) {
-      log('shire_cancel: docid ' + docid + ' not in search_array "' + searchArray.value + '"');
-      shireSay('Shire: το id ' + docid + ' δεν ανήκει στη λίστα. Δεν ακυρώθηκε τίποτα.', 'fail');
+    // The list may have changed during the wait: the same row must still pass.
+    const { docid, row, refusal } = findCancellable(number);
+    if (refusal || docid !== first.docid) {
+      shireSay(refusal || 'Shire: η λίστα άλλαξε την ώρα του ελέγχου. Δεν ακυρώθηκε τίποτα.', 'fail');
       return;
     }
 
@@ -428,42 +413,61 @@
     log('shire_cancel: notice ' + number + ' docid=' + docid + ', jqPost fields=' + fields.length);
     shireSay('Shire: ακύρωση ειδοποίησης ' + number + '…');
 
-    const resp = await fetch(ORIGIN + '/loads/notices_actions.php', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        'X-Requested-With': 'XMLHttpRequest',
-      },
-      body: buildCancelBody(docid, fields).toString(),
-    });
-    const text = await resp.text();
-    log('shire_cancel: HTTP ' + resp.status + ', response: ' + text.slice(0, 300));
+    let resp = null;
+    try {
+      resp = await fetch(ORIGIN + '/loads/notices_actions.php', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: buildCancelBody(docid, fields).toString(),
+      });
+      const text = await resp.text();
+      log('shire_cancel: HTTP ' + resp.status + ', response: ' + text.slice(0, 300));
+    } catch (e) {
+      // It may have reached Oxygen: never say that nothing happened.
+      error('shire_cancel: ' + e.message);
+      shireSay('Shire: η ακύρωση της ' + number + ' στάλθηκε, αλλά δεν ήρθε απάντηση από το Oxygen. Έλεγξε τη λίστα.', 'fail');
+      return;
+    }
     if (!resp.ok) {
       shireSay('Shire: το Oxygen απάντησε ' + resp.status + ' στην ακύρωση της ' + number + '. Έλεγξε τη λίστα.', 'fail');
       return;
     }
 
-    // The toast must survive the reload, and the reload checks that it took.
-    try { sessionStorage.setItem(FLASH_KEY, JSON.stringify({ number: number, at: Date.now() })); } catch (e) { /* storage blocked */ }
-    shireSay('Η ειδοποίηση Νο ' + number + ' ακυρώθηκε');
+    // The reload checks that it took; without storage nothing would report the result.
+    try {
+      sessionStorage.setItem(FLASH_KEY, JSON.stringify({ number: number, docid: docid, at: Date.now() }));
+    } catch (e) {
+      shireSay('Shire: η ακύρωση της ' + number + ' στάλθηκε, αλλά δεν μπορεί να ελεγχθεί αυτόματα. Έλεγξε τη λίστα.', 'fail');
+      return;
+    }
+    shireSay('Shire: η ακύρωση της ειδοποίησης ' + number + ' στάλθηκε, γίνεται έλεγχος…');
     setTimeout(() => window.location.reload(), 1200);
   }
 
-  // After the reload: show the result once, and warn if the row does not read cancelled.
+  // After the reload: report once what the list shows. The default list hides cancelled
+  // notices, so a missing row is success, but only once the list has rendered.
   async function showCancelFlash() {
     let flash = null;
     try {
       flash = JSON.parse(sessionStorage.getItem(FLASH_KEY) || 'null');
       sessionStorage.removeItem(FLASH_KEY);
     } catch (e) { return; }
-    if (!flash || !NOTICE_NUMBER_RE.test(String(flash.number)) || Date.now() - flash.at > 60000) return;
+    if (!flash || !NOTICE_NUMBER_RE.test(String(flash.number)) || !DOCID_RE.test(String(flash.docid))) return;
+    if (Date.now() - flash.at > 60000) return;
     const number = String(flash.number);
-    const rows = await waitForMatch(() => {
-      const r = findNoticeRows(number);
-      return r.length ? r : null;
-    }, 5000);
-    if (rows && rows.length === 1 && getTempId(rows[0]) && !rowLooksCancelled(rows[0])) {
+
+    const rendered = await waitForMatch(() => document.querySelector('table tr[id^="notice_id_"]'), 8000);
+    if (!rendered) {
+      shireSay('Shire: η ακύρωση της ειδοποίησης ' + number + ' δεν μπόρεσε να επιβεβαιωθεί, η λίστα δεν φορτώθηκε. Έλεγξε τη λίστα.', 'fail');
+      return;
+    }
+    await sleep(500); // let the rest of the rows land before reading "gone" as cancelled
+    const row = document.getElementById('notice_id_' + flash.docid) || findNoticeRows(number)[0];
+    if (row && statusOf(row) !== STATUS_CANCELLED) {
       shireSay('Shire: η ειδοποίηση ' + number + ' ΔΕΝ φαίνεται ακυρωμένη στη λίστα. Έλεγξέ τη.', 'fail');
       return;
     }
