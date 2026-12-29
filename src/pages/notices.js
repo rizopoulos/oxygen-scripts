@@ -62,9 +62,10 @@
     }
   `);
 
-  // Get the notice_temp_id from a row's conversion link
+  // Get the notice_temp_id from a row's convert control: was an <a>, since Dec 2026
+  // two <button>s (invoice/receipt, same docid) in the row's kebab menu.
   function getTempId(row) {
-    const link = row.querySelector('a[data-action="notices-converte_to_invoice"]');
+    const link = row.querySelector('[data-action="notices-converte_to_invoice"][data-docid]');
     return link ? link.getAttribute('data-docid') : null;
   }
 
